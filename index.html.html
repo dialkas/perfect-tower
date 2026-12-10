@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Башня</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#1a1c2c;font-family:'Segoe UI',Arial,sans-serif;-webkit-user-select:none;user-select:none;touch-action:manipulation}
+  #c{display:block;width:100%;height:100%}
+  .ui{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;pointer-events:none}
+  .panel{pointer-events:auto;background:rgba(10,12,30,.85);border:1px solid rgba(255,255,255,.15);border-radius:22px;padding:28px 36px;text-align:center;backdrop-filter:blur(6px);box-shadow:0 10px 40px rgba(0,0,0,.5)}
+  h1{margin:0 0 6px;font-size:36px;letter-spacing:3px}
+  .sub{opacity:.7;font-size:14px;margin-bottom:16px}
+  .big{font-size:54px;font-weight:800;line-height:1;margin-top:8px}
+  .best{opacity:.75;font-size:14px;margin-top:8px}
+  button{pointer-events:auto;display:block;width:100%;margin-top:14px;font-size:17px;font-weight:700;color:#fff;background:linear-gradient(180deg,#ff9d4d,#ff6b3d);border:none;border-radius:14px;padding:14px 20px;cursor:pointer;box-shadow:0 4px 0 #c94a1f;transition:transform .05s}
+  button:active{transform:translateY(3px);box-shadow:0 1px 0 #c94a1f}
+  button.ghost{background:rgba(255,255,255,.12);box-shadow:0 4px 0 rgba(0,0,0,.35)}
+  #hud{position:absolute;top:14px;left:0;right:0;text-align:center;color:#fff;pointer-events:none;text-shadow:0 2px 8px rgba(0,0,0,.5)}
+  #score{font-size:46px;font-weight:800}
+  #combo{font-size:16px;color:#ffd76b;height:22px;font-weight:700}
+  .hint{font-size:12px;opacity:.55;margin-top:14px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><div id="score"></div><div id="combo"></div></div>
+<div class="ui" id="menu">
+  <div class="panel">
+    <h1>БАШНЯ</h1>
+    <div class="sub">Тапни или нажми пробел, чтобы поставить блок.<br>Попадёшь точно — блок вырастет обратно!</div>
+    <button id="btnStart">Играть</button>
+    <div class="hint" id="menuBest"></div>
+  </div>
+</div>
+<div class="ui" id="over" style="display:none">
+  <div class="panel">
+    <h1 style="font-size:26px">Башня рухнула!</h1>
+    <div class="big" id="overScore">0</div>
+    <div class="best" id="overBest"></div>
+    <button id="btnRevive">&#9654; Продолжить за рекламу</button>
+    <button id="btnRestart" class="ghost">Заново</button>
+  </div>
+</div>
+<script src="/sdk.js"></script>
+<script>
+"use strict";
+// ---------- SDK Яндекса ----------
+let ysdk = null;
+try {
+  if (typeof YaGames !== "undefined") {
+    YaGames.init().then(function (s) {
+      ysdk = s;
+      try { ysdk.features.LoadingAPI.ready(); } catch (e) {}
+    }).catch(function () {});
+  }
+} catch (e) {}
+
+// ---------- canvas ----------
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+let W = 0, H = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  cv.style.width = W + "px"; cv.style.height = H + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resize); resize();
+
+// ---------- звук (WebAudio, без внешних файлов) ----------
+let AC = null;
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") { try { AC.resume(); } catch (e) {} }
+  return AC;
+}
+function beep(f, dur, type, vol, slide) {
+  const a = ac(); if (!a) return;
+  try {
+    const o = a.createOscillator(), g = a.createGain();
+    o.type = type || "sine"; o.frequency.value = f;
+    if (slide) o.frequency.linearRampToValueAtTime(Math.max(40, f + slide), a.currentTime + dur);
+    g.gain.setValueAtTime(vol || .12, a.currentTime);
+    g.gain.exponentialRampToValueAtTime(.001, a.currentTime + dur);
+    o.connect(g); g.connect(a.destination);
+    o.start(); o.stop(a.currentTime + dur);
+  } catch (e) {}
+}
+const sfx = {
+  place: function () { beep(170, .07, "square", .10); },
+  perfect: function (c) {
+    const b = 520 + Math.min(c, 8) * 45;
+    beep(b, .10, "sine", .15); setTimeout(function () { beep(b * 1.5, .14, "sine", .13); }, 70);
+  },
+  over: function () { beep(320, .55, "sawtooth", .14, -240); },
+  click: function () { beep(700, .05, "sine", .07); }
+};
+document.addEventListener("visibilitychange", function () {
+  if (document.hidden && AC) { try { AC.suspend(); } catch (e) {} }
+  else if (AC) { try { AC.resume(); } catch (e) {} }
+});
+
+// ---------- состояние ----------
+const BLOCK_H = 26;
+const S = {
+  state: "menu", blocks: [], cur: null, camY: 0, camTarget: 0,
+  score: 0, combo: 0, best: +(localStorage.getItem("tower_best") || 0),
+  t: 0, debris: [], parts: [], texts: [], shake: 0, stars: []
+};
+(function () {
+  let s = 12345;
+  for (let i = 0; i < 90; i++) {
+    s = (s * 16807) % 2147483647;
+    const r1 = s / 2147483647; s = (s * 16807) % 2147483647;
+    S.stars.push({ x: r1, y: s / 2147483647, r: .5 + (s % 100) / 100 * 1.4, p: (s % 628) / 100 });
+  }
+})();
+
+function baseW() { return Math.min(W * 0.55, 300); }
+function speed() { return Math.min(160 + S.score * 3.2, 430); }
+
+function reset() {
+  S.blocks = [{ x: W / 2, y: H * 0.72, w: baseW(), hue: 205 }];
+  S.camY = S.blocks[0].y - H * 0.62; S.camTarget = S.camY;
+  S.score = 0; S.combo = 0; S.debris = []; S.parts = []; S.texts = []; S.shake = 0;
+  spawn();
+}
+function spawn() {
+  const prev = S.blocks[S.blocks.length - 1];
+  S.cur = { x: W / 2 < prev.x ? 60 : W - 60, y: prev.y - BLOCK_H, w: prev.w, hue: (S.blocks.length * 14) % 360, dir: 1 };
+}
+function drop() {
+  if (S.state !== "play" || !S.cur) return;
+  const prev = S.blocks[S.blocks.length - 1], cur = S.cur;
+  const left = Math.max(prev.x - prev.w / 2, cur.x - cur.w / 2);
+  const right = Math.min(prev.x + prev.w / 2, cur.x + cur.w / 2);
+  const overlap = right - left;
+  if (overlap <= 0) { gameOver(); return; }
+  const dx = cur.x - prev.x;
+  if (Math.abs(dx) <= 7) {
+    // идеально: блок слегка вырастает
+    cur.x = prev.x; cur.w = Math.min(prev.w + 8, baseW());
+    S.combo++; S.score += 1 + S.combo;
+    S.texts.push({ x: cur.x, y: cur.y, txt: (S.combo > 1 ? "Идеально x" + S.combo + "  +" + (1 + S.combo) : "Идеально!"), life: 1 });
+    for (let i = 0; i < 14; i++) S.parts.push({
+      x: cur.x + (Math.random() - .5) * cur.w, y: cur.y + BLOCK_H / 2,
+      vx: (Math.random() - .5) * 160, vy: -Math.random() * 160 - 40, life: .6 + Math.random() * .3, hue: cur.hue
+    });
+    sfx.perfect(S.combo);
+  } else {
+    // срезаем свес
+    const oldR = cur.x + cur.w / 2, oldL = cur.x - cur.w / 2;
+    if (dx > 0 && oldR - right > 1) S.debris.push({ x: (right + oldR) / 2, y: cur.y, w: oldR - right, hue: cur.hue, vx: 60, vy: -60, rot: 0, vr: 2.5 });
+    if (dx < 0 && left - oldL > 1) S.debris.push({ x: (left + oldL) / 2, y: cur.y, w: left - oldL, hue: cur.hue, vx: -60, vy: -60, rot: 0, vr: -2.5 });
+    cur.w = overlap; cur.x = (left + right) / 2;
+    S.combo = 0; S.score += 1;
+    sfx.place();
+  }
+  S.blocks.push({ x: cur.x, y: cur.y, w: cur.w, hue: cur.hue });
+  S.camTarget = cur.y - H * 0.62;
+  spawn();
+}
+function gameOver() {
+  S.state = "over"; S.cur = null; S.shake = 12; sfx.over();
+  if (S.score > S.best) { S.best = S.score; try { localStorage.setItem("tower_best", S.best); } catch (e) {} }
+  document.getElementById("overScore").textContent = S.score;
+  document.getElementById("overBest").textContent = "Рекорд: " + S.best;
+  document.getElementById("over").style.display = "flex";
+}
+function revive() {
+  document.getElementById("over").style.display = "none";
+  S.state = "play"; S.combo = 0;
+  spawn();
+}
+
+// ---------- реклама ----------
+function showAd(onDone) {
+  sfx.click();
+  if (ysdk && ysdk.adv) {
+    try {
+      ysdk.adv.showRewardedVideo({ callbacks: {
+        onRewarded: onDone,
+        onClose: onDone, // страховка: пропускаем и без награды (на площадке награда строгая)
+        onError: onDone
+      }});
+      return;
+    } catch (e) {}
+  }
+  onDone(); // локальный запуск без SDK
+}
+
+// ---------- ввод ----------
+function act() { if (S.state === "play") drop(); }
+cv.addEventListener("pointerdown", function (e) { e.preventDefault(); act(); });
+window.addEventListener("keydown", function (e) {
+  if (e.code === "Space" || e.code === "ArrowDown") { e.preventDefault(); act(); }
+});
+document.getElementById("btnStart").addEventListener("click", function () {
+  sfx.click(); document.getElementById("menu").style.display = "none"; reset(); S.state = "play";
+});
+document.getElementById("btnRestart").addEventListener("click", function () {
+  sfx.click(); document.getElementById("over").style.display = "none"; reset(); S.state = "play";
+});
+document.getElementById("btnRevive").addEventListener("click", function () { showAd(revive); });
+
+// ---------- фон ----------
+function lerp(a, b, t) { return a + (b - a) * t; }
+function palette(h) { // h — «высота» 0..1, цикл день-закат-ночь
+  const ph = (h % 1) * 3;
+  const day = [116, 205, 255], sunset = [255, 140, 105], night = [26, 28, 60];
+  let a, b, k;
+  if (ph < 1) { a = day; b = sunset; k = ph; } else { a = sunset; b = night; k = ph - 1; }
+  return [0, 1, 2].map(function (i) { return Math.round(lerp(a[i], b[i], k)); });
+}
+function bg() {
+  const c = palette(Math.min(S.score, 150) / 150);
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "rgb(" + c[0] + "," + c[1] + "," + c[2] + ")");
+  const c2 = [Math.round(c[0] * .55), Math.round(c[1] * .55), Math.round(c[2] * .7)];
+  g.addColorStop(1, "rgb(" + c2[0] + "," + c2[1] + "," + c2[2] + ")");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // звёзды проступают к «ночи»
+  const nightness = Math.max(0, Math.min(1, (Math.min(S.score, 150) / 150 - .6) / .4));
+  if (nightness > 0) {
+    ctx.save();
+    for (let i = 0; i < S.stars.length; i++) {
+      const st = S.stars[i];
+      const sy = (st.y * H * 1.4 - S.camY * 0.25) % (H * 1.4);
+      const tw = .5 + .5 * Math.sin(S.t * 2 + st.p);
+      ctx.globalAlpha = nightness * (.35 + .55 * tw);
+      ctx.fillStyle = "#fff";
+      ctx.beginPath(); ctx.arc(st.x * W, sy, st.r, 0, 6.29); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+// ---------- отрисовка блока ----------
+function drawBlock(x, yTop, w, hue, alpha) {
+  const y = yTop - S.camY;
+  if (y > H + 40 || y + BLOCK_H < -40) return;
+  ctx.save(); if (alpha !== undefined) ctx.globalAlpha = alpha;
+  const g = ctx.createLinearGradient(x - w / 2, 0, x + w / 2, 0);
+  g.addColorStop(0, "hsl(" + hue + ",65%,62%)");
+  g.addColorStop(.5, "hsl(" + hue + ",65%,52%)");
+  g.addColorStop(1, "hsl(" + hue + ",65%,38%)");
+  ctx.fillStyle = g;
+  ctx.fillRect(x - w / 2, y, w, BLOCK_H);
+  ctx.fillStyle = "hsla(" + hue + ",80%,78%,.9)";
+  ctx.fillRect(x - w / 2, y, w, 4);
+  ctx.strokeStyle = "rgba(0,0,0,.18)"; ctx.lineWidth = 1;
+  ctx.strokeRect(x - w / 2 + .5, y + .5, w - 1, BLOCK_H - 1);
+  ctx.restore();
+}
+
+// ---------- главный цикл ----------
+let last = 0;
+function frame(ts) {
+  const dt = Math.min((ts - last) / 1000 || 0, .05); last = ts;
+  S.t += dt;
+
+  if (S.state === "play" && S.cur) {
+    const m = 14;
+    S.cur.x += S.cur.dir * speed() * dt;
+    if (S.cur.x - S.cur.w / 2 < m) { S.cur.x = m + S.cur.w / 2; S.cur.dir = 1; }
+    if (S.cur.x + S.cur.w / 2 > W - m) { S.cur.x = W - m - S.cur.w / 2; S.cur.dir = -1; }
+  }
+  S.camY += (S.camTarget - S.camY) * Math.min(1, dt * 8);
+
+  // мусор и частицы
+  for (let i = S.debris.length - 1; i >= 0; i--) {
+    const d = S.debris[i];
+    d.vy += 900 * dt; d.x += d.vx * dt; d.y += d.vy * dt; d.rot += d.vr * dt;
+    if (d.y - S.camY > H + 120) S.debris.splice(i, 1);
+  }
+  for (let i = S.parts.length - 1; i >= 0; i--) {
+    const p = S.parts[i];
+    p.vy += 500 * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+    if (p.life <= 0) S.parts.splice(i, 1);
+  }
+  for (let i = S.texts.length - 1; i >= 0; i--) {
+    S.texts[i].life -= dt; S.texts[i].y -= 30 * dt;
+    if (S.texts[i].life <= 0) S.texts.splice(i, 1);
+  }
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 30);
+
+  // ---- рисуем ----
+  ctx.save();
+  if (S.shake > 0) ctx.translate((Math.random() - .5) * S.shake, (Math.random() - .5) * S.shake);
+  bg();
+
+  // земля-платформа
+  const base = S.blocks[0];
+  const gy = base.y + BLOCK_H - S.camY;
+  if (gy < H + 60) {
+    ctx.fillStyle = "rgba(0,0,0,.25)";
+    ctx.fillRect(base.x - base.w / 2 - 14, gy, base.w + 28, Math.max(0, H - gy));
+  }
+
+  for (let i = 0; i < S.blocks.length; i++) {
+    const b = S.blocks[i];
+    drawBlock(b.x, b.y, b.w, b.hue, i === S.blocks.length - 1 ? 1 : Math.max(.45, 1 - (S.blocks.length - 1 - i) * .012));
+  }
+  if (S.cur) drawBlock(S.cur.x, S.cur.y, S.cur.w, S.cur.hue, 1);
+  for (let i = 0; i < S.debris.length; i++) {
+    const d = S.debris[i];
+    ctx.save(); ctx.translate(d.x, d.y - S.camY + BLOCK_H / 2); ctx.rotate(d.rot);
+    ctx.fillStyle = "hsl(" + d.hue + ",60%,50%)";
+    ctx.fillRect(-d.w / 2, -BLOCK_H / 2, d.w, BLOCK_H);
+    ctx.restore();
+  }
+  for (let i = 0; i < S.parts.length; i++) {
+    const p = S.parts[i];
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = "hsl(" + p.hue + ",90%,70%)";
+    ctx.fillRect(p.x - 2, p.y - S.camY - 2, 4, 4);
+    ctx.globalAlpha = 1;
+  }
+  ctx.font = "700 20px 'Segoe UI',Arial"; ctx.textAlign = "center";
+  for (let i = 0; i < S.texts.length; i++) {
+    const t = S.texts[i];
+    ctx.globalAlpha = Math.min(1, t.life * 2);
+    ctx.fillStyle = "#ffd76b";
+    ctx.strokeStyle = "rgba(0,0,0,.4)"; ctx.lineWidth = 3;
+    ctx.strokeText(t.txt, t.x, t.y - S.camY - 10);
+    ctx.fillText(t.txt, t.x, t.y - S.camY - 10);
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+
+  // HUD
+  document.getElementById("score").textContent = S.score;
+  document.getElementById("combo").textContent = S.combo > 1 ? "Серия x" + S.combo : "";
+
+  requestAnimationFrame(frame);
+}
+
+const mb = document.getElementById("menuBest");
+mb.textContent = S.best > 0 ? "Ваш рекорд: " + S.best : "";
+reset(); S.state = "menu";
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
